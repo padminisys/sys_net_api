@@ -37,39 +37,85 @@ check_debian() {
     if ! grep -q "Debian" /etc/os-release; then
         error "This script is designed for Debian systems"
     fi
+    
+    local debian_version=$(grep VERSION_ID /etc/os-release | cut -d'"' -f2 || echo "unknown")
+    local debian_codename=$(grep VERSION_CODENAME /etc/os-release | cut -d'=' -f2 || echo "unknown")
+    
     log "Detected Debian system: $(grep PRETTY_NAME /etc/os-release | cut -d'"' -f2)"
+    log "Version: $debian_version, Codename: $debian_codename"
+    
+    # Warn about testing/unstable versions
+    if [[ "$debian_codename" == "trixie" ]] || [[ "$debian_codename" == "sid" ]]; then
+        warn "You are running Debian testing/unstable ($debian_codename)"
+        warn "Some packages may have different names or may not be available"
+        warn "This script will adapt to your system automatically"
+    fi
 }
 
 update_system() {
     log "Updating system packages..."
     apt-get update -qq
     apt-get upgrade -y -qq
-    apt-get install -y -qq \
-        curl \
-        wget \
-        gnupg \
-        software-properties-common \
-        apt-transport-https \
-        ca-certificates \
+    
+    # Install basic packages (software-properties-common may not exist in Debian testing/unstable)
+    local basic_packages=(
+        curl
+        wget
+        gnupg
+        apt-transport-https
+        ca-certificates
         lsb-release
+    )
+    
+    # Try to install software-properties-common if available
+    if apt-cache show software-properties-common >/dev/null 2>&1; then
+        basic_packages+=(software-properties-common)
+        log "Adding software-properties-common to installation"
+    else
+        warn "software-properties-common not available in this Debian version, skipping"
+    fi
+    
+    apt-get install -y -qq "${basic_packages[@]}"
 }
 
 install_ovs_ovn() {
     log "Installing Open vSwitch and OVN packages..."
     
-    # Install OVS and OVN from Debian repositories
-    apt-get install -y -qq \
-        openvswitch-switch \
-        openvswitch-common \
-        ovn-central \
-        ovn-host \
-        ovn-common \
-        python3-openvswitch \
-        python3-ovs
+    # Define OVS/OVN packages
+    local ovs_packages=(
+        openvswitch-switch
+        openvswitch-common
+        python3-openvswitch
+    )
+    
+    local ovn_packages=(
+        ovn-central
+        ovn-host
+        ovn-common
+    )
+    
+    # Check for python3-ovs package (may not exist in all versions)
+    if apt-cache show python3-ovs >/dev/null 2>&1; then
+        ovs_packages+=(python3-ovs)
+        log "Adding python3-ovs to installation"
+    else
+        warn "python3-ovs not available, using python3-openvswitch only"
+    fi
+    
+    # Install OVS packages
+    log "Installing OVS packages: ${ovs_packages[*]}"
+    apt-get install -y -qq "${ovs_packages[@]}"
+    
+    # Install OVN packages
+    log "Installing OVN packages: ${ovn_packages[*]}"
+    apt-get install -y -qq "${ovn_packages[@]}"
     
     # Enable and start OVS service
     systemctl enable openvswitch-switch
     systemctl start openvswitch-switch
+    
+    # Wait for OVS to start
+    sleep 2
     
     log "OVS version: $(ovs-vsctl --version | head -1)"
     log "OVN version: $(ovn-nbctl --version | head -1)"
@@ -78,18 +124,39 @@ install_ovs_ovn() {
 install_libvirt() {
     log "Installing libvirt and virtualization tools..."
     
-    apt-get install -y -qq \
-        qemu-kvm \
-        libvirt-daemon-system \
-        libvirt-clients \
-        virtinst \
-        virt-manager \
-        bridge-utils \
+    local libvirt_packages=(
+        qemu-kvm
+        libvirt-daemon-system
+        libvirt-clients
+        bridge-utils
         python3-libvirt
+    )
+    
+    # Optional packages that may not be available in all versions
+    local optional_packages=(
+        virtinst
+        virt-manager
+    )
+    
+    # Install core libvirt packages
+    apt-get install -y -qq "${libvirt_packages[@]}"
+    
+    # Try to install optional packages
+    for pkg in "${optional_packages[@]}"; do
+        if apt-cache show "$pkg" >/dev/null 2>&1; then
+            log "Installing optional package: $pkg"
+            apt-get install -y -qq "$pkg"
+        else
+            warn "Optional package $pkg not available, skipping"
+        fi
+    done
     
     # Enable and start libvirt
     systemctl enable libvirtd
     systemctl start libvirtd
+    
+    # Wait for libvirt to start
+    sleep 2
     
     # Add current user to libvirt group if not root
     if [[ -n "${SUDO_USER:-}" ]]; then
@@ -101,22 +168,64 @@ install_libvirt() {
 install_networking_tools() {
     log "Installing networking and debugging tools..."
     
-    apt-get install -y -qq \
-        iproute2 \
-        iputils-ping \
-        traceroute \
-        tcpdump \
-        netcat-openbsd \
-        nftables \
-        iptables \
-        ethtool \
-        net-tools \
-        dnsutils \
-        jq \
-        python3-pip \
+    # Core networking tools (should be available in all Debian versions)
+    local core_tools=(
+        iproute2
+        iputils-ping
+        tcpdump
+        nftables
+        iptables
+        ethtool
+        python3-pip
+        jq
+    )
+    
+    # Optional tools that may have different names or availability
+    local optional_tools=(
+        traceroute
+        netcat-openbsd
+        net-tools
+        dnsutils
         python3-yaml
+    )
+    
+    # Install core tools
+    log "Installing core networking tools..."
+    apt-get install -y -qq "${core_tools[@]}"
+    
+    # Install optional tools with fallbacks
+    for tool in "${optional_tools[@]}"; do
+        if apt-cache show "$tool" >/dev/null 2>&1; then
+            log "Installing $tool"
+            apt-get install -y -qq "$tool"
+        else
+            case "$tool" in
+                "netcat-openbsd")
+                    if apt-cache show netcat >/dev/null 2>&1; then
+                        log "Installing netcat (fallback for netcat-openbsd)"
+                        apt-get install -y -qq netcat
+                    else
+                        warn "No netcat package available"
+                    fi
+                    ;;
+                "traceroute")
+                    if apt-cache show inetutils-traceroute >/dev/null 2>&1; then
+                        log "Installing inetutils-traceroute (fallback for traceroute)"
+                        apt-get install -y -qq inetutils-traceroute
+                    else
+                        warn "No traceroute package available"
+                    fi
+                    ;;
+                *)
+                    warn "Optional tool $tool not available, skipping"
+                    ;;
+            esac
+        fi
+    done
     
     # Install Python networking libraries
+    log "Installing Python networking libraries..."
+    pip3 install --quiet --break-system-packages netaddr ipaddress 2>/dev/null || \
     pip3 install --quiet netaddr ipaddress
 }
 
@@ -161,15 +270,19 @@ net.core.wmem_max = 16777216
 
 # Increase maximum number of open files
 fs.file-max = 1048576
-
-# Bridge netfilter settings
+EOF
+    
+    # Apply sysctl settings (suppress bridge warnings if bridge module not loaded)
+    sysctl -p /etc/sysctl.d/99-ovs-ovn.conf 2>/dev/null || true
+    
+    # Apply bridge settings separately after bridge module is loaded
+    cat > /etc/sysctl.d/99-ovs-ovn-bridge.conf << EOF
+# Bridge netfilter settings (applied after bridge module loads)
 net.bridge.bridge-nf-call-iptables = 0
 net.bridge.bridge-nf-call-ip6tables = 0
 net.bridge.bridge-nf-call-arptables = 0
 EOF
     
-    # Apply sysctl settings
-    sysctl -p /etc/sysctl.d/99-ovs-ovn.conf
     log "Kernel parameters configured"
 }
 
